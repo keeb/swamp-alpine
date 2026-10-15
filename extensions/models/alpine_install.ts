@@ -56,7 +56,7 @@ export const model: {
   methods: Record<string, unknown>;
 } = {
   type: "@keeb/alpine/install",
-  version: "2026.03.29.2",
+  version: "2026.10.11.1",
   resources: {
     "result": {
       description: "Alpine install result",
@@ -149,6 +149,9 @@ export const model: {
           // Fix apk repos to latest-stable main+community
           `echo 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/main' > /mnt/etc/apk/repositories`,
           `echo 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/community' >> /mnt/etc/apk/repositories`,
+          // Carry over extra repos from the PXE system (e.g. local mirror) + their signing keys
+          `(grep -v -e '^#' -e 'dl-cdn.alpinelinux.org' /etc/apk/repositories >> /mnt/etc/apk/repositories || true)`,
+          `cp -n /etc/apk/keys/* /mnt/etc/apk/keys/`,
           // Mount necessary filesystems for chroot
           `mount -t proc proc /mnt/proc`,
           `mount -t sysfs sys /mnt/sys`,

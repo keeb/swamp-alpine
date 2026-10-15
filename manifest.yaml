@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@keeb/alpine"
-version: "2026.05.25.1"
+version: "2026.10.15.1"
 description: "Alpine Linux disk install + overlay packaging (https://github.com/keeb/swamp-alpine)"
 repository: https://github.com/keeb/swamp-alpine
 additionalFiles:
@@ -16,9 +16,9 @@ models:
   - alpine_overlay.ts
   - alpine_packages.ts
 workflows:
-  - create-stateful-vm/workflow.yaml
-  - deploy-apkovl/workflow.yaml
-  - provision-packages/workflow.yaml
+  - workflow-87981e7d-2f19-4a6e-b1ae-7afd6984cb8c.yaml
+  - workflow-865bb9bf-9008-4a1d-8b8a-f9445b9aa3c9.yaml
+  - workflow-a0a75f74-513b-41c8-be8a-d146b357184a.yaml
 skills:
   - alpine
 dependencies:

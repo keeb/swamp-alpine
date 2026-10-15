@@ -1,0 +1,63 @@
+id: a0a75f74-513b-41c8-be8a-d146b357184a
+name: '@keeb/provision-packages'
+description: Authenticate, ensure a VM is running, then install packages and enable services
+inputs:
+  properties:
+    vmName:
+      type: string
+      description: Name of the VM to provision packages on
+    packages:
+      type: array
+      items:
+        type: string
+      description: List of apk packages to install
+    services:
+      type: array
+      items:
+        type: string
+      description: Services to enable after install
+  required:
+    - vmName
+    - packages
+jobs:
+  - name: provision
+    description: Auth, start VM, install packages
+    steps:
+      - name: auth
+        description: Authenticate with Proxmox
+        task:
+          type: model_method
+          modelIdOrName: keebDev02
+          methodName: auth
+        dependsOn: []
+        weight: 0
+      - name: ensure-running
+        description: Start VM if not already running
+        task:
+          type: model_method
+          modelIdOrName: fleet
+          methodName: start
+          inputs:
+            vmName: '${{ inputs.vmName }}'
+        dependsOn:
+          - step: auth
+            condition:
+              type: succeeded
+        weight: 0
+      - name: install-packages
+        description: Install apk packages and enable services on the VM
+        task:
+          type: model_method
+          modelIdOrName: alpinePackages
+          methodName: provision
+          inputs:
+            packages: '${{ inputs.packages }}'
+            services: '${{ inputs.services }}'
+        dependsOn:
+          - step: ensure-running
+            condition:
+              type: succeeded
+        weight: 0
+    dependsOn: []
+    weight: 0
+version: 1
