@@ -28,12 +28,18 @@ chroot setup (SSH keys, repos, qemu-guest-agent).
   - `sshHost` (string, required) — IP/hostname of the PXE-booted VM
   - `sshUser` (string, default `root`)
 - **methods**:
-  - `install(hostname, password, disk?)` — `disk` defaults to `/dev/sda`.
-    Generates a `setup-alpine.conf` answer file, runs
+  - `install(hostname, password, disk?, dnsServer?, dnsDomain?)` — `disk`
+    defaults to `/dev/sda`, `dnsDomain` to `local`; `dnsServer` (IPv4) defaults
+    to the author's lab resolver, so set it for other networks.
+    `password` is marked sensitive: supply it with
+    `${{ vault.get('<vault>', '<key>') }}`, not a literal. Generates a
+    `setup-alpine.conf` answer file, runs
     `ERASE_DISKS=<disk> setup-alpine -e -f /tmp/setup-alpine.conf`, then mounts
-    `<disk>3` and `<disk>1` and chroots in to copy authorized_keys, rewrite
+    partitions 3 (root) and 1 (boot) of `<disk>` (`p3`/`p1` for nvme-style
+    names) and chroots in to copy authorized_keys, rewrite
     `/etc/apk/repositories` to `latest-stable`, install qemu-guest-agent, and
-    set the root password.
+    set the root password. If post-install fails, `/mnt` is unmounted so the
+    method can be retried.
 - **resources**: `result` (lifetime `infinite`, gc 10).
 
 ### `@keeb/alpine/overlay`
@@ -44,10 +50,12 @@ server for diskless PXE boot.
 - **globalArguments**: `sshHost`, `sshUser` (same shape as install).
 - **methods**:
   - `deployApkovl(tftpHost, tftpPath)` — runs
-    `lbu package /tmp/<hostname>.apkovl.tar.gz` on the VM, SCPs it down to local
-    `/tmp`, then SCPs it up to
+    `lbu package /tmp/<hostname>.apkovl.tar.gz` on the VM, SCPs it down to a
+    private local temp directory, then SCPs it up to
     `root@<tftpHost>:<tftpPath>/alpine.apkovl.tar.gz`. The destination filename
-    is always `alpine.apkovl.tar.gz` regardless of the VM hostname.
+    is always `alpine.apkovl.tar.gz` regardless of the VM hostname. `tftpPath`
+    must be an absolute path. Local and remote temp files are removed on
+    success and failure.
 - **resources**: `overlay` (lifetime `infinite`, gc 10).
 
 ### `@keeb/alpine/packages`
@@ -59,7 +67,8 @@ VM.
 - **methods**:
   - `provision(packages[], services?[])` — runs `apk update && apk add <pkgs>`,
     then `rc-update add <svc> default && rc-service <svc> start` for each
-    service.
+    service. Package names (optionally `name@tag` and a version constraint
+    like `curl>8.0`) and service names are validated and shell-quoted.
 - **resources**: `result` (lifetime `infinite`, gc 10).
 
 ## Workflows
@@ -110,16 +119,20 @@ models:
 
 The `fleet.start` step must run before any alpine method so the VM has an IP the
 CEL expression can resolve. Every model throws
-`sshHost is required — VM must be running with an IP` if the value is empty.
+`sshHost is required — VM must be running with an IP` if the value is empty,
+and a `valid-ssh-target` pre-flight check (label `policy`) rejects empty or
+malformed `sshHost`/`sshUser` values before a method runs.
 
 ## Gotchas
 
 - **PXE kernel SCSI modules**: `install` explicitly `modprobe`s `virtio_scsi`
   and `sd_mod` and waits up to 60s for the disk node before invoking
   `setup-alpine`. The PXE-booted netboot kernel does not autoload them.
-- **Disk partition layout is hardcoded**: post-install assumes `<disk>3` is root
-  and `<disk>1` is `/boot` (default `setup-alpine -m sys` layout). Custom
-  partition schemes will break the chroot mounts.
+- **Disk partition layout is hardcoded**: post-install assumes partition 3 is
+  root and partition 1 is `/boot` (default `setup-alpine -m sys` layout).
+  Custom partition schemes will break the chroot mounts.
+- **install is destructive**: it erases `<disk>`. Re-running it against a VM
+  that already booted from disk reinstalls it.
 - **Authorized_keys source**: install copies `/root/.ssh/authorized_keys` from
   the _PXE environment_ into the new system. The PXE image must already have the
   operator's public key baked in.
@@ -129,10 +142,8 @@ CEL expression can resolve. Every model throws
 - **TFTP destination is fixed**: `deployApkovl` always writes
   `<tftpPath>/alpine.apkovl.tar.gz` on the TFTP host as `root` over SCP. The
   TFTP server must accept root SSH key auth from the swamp host.
-- **No password sanitization**: the root password is interpolated directly into
-  shell strings (`echo 'root:${password}' | chpasswd`). Avoid single quotes,
-  newlines, or shell metacharacters in passwords — use vault references and
-  alphanumerics.
+- **Password handling**: the password is sent to `chpasswd` on stdin over SSH,
+  never on a command line, so any characters work except newlines and NUL.
 - **`deploy-apkovl` is hard-coded to `gold-image`**: there are no inputs. To
   deploy a different overlay source, edit the workflow YAML.
 - **SSH host key checking is disabled** (`StrictHostKeyChecking=no`,

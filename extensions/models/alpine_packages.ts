@@ -1,9 +1,17 @@
 /**
  * @keeb/alpine/packages model — install apk packages and optionally
  * enable OpenRC services on a running Alpine VM over SSH.
+ *
+ * @module
  */
 import { z } from "npm:zod@4";
-import { sshExec, waitForSsh } from "./lib/ssh.ts";
+import {
+  assertSshHost,
+  assertSshUser,
+  shellQuote,
+  sshExec,
+  waitForSsh,
+} from "./lib/ssh.ts";
 
 const GlobalArgs = z.object({
   sshHost: z.string().describe(
@@ -12,11 +20,24 @@ const GlobalArgs = z.object({
   sshUser: z.string().default("root").describe("SSH user (default 'root')"),
 });
 
+/**
+ * apk world dependency: package name, optional `@tag` repository pin and
+ * optional version constraint (`=`, `<`, `>`, `~`). No leading dash.
+ */
+export const APK_PACKAGE_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._+-]*(?:@[A-Za-z0-9._-]+)?(?:[=<>~]{1,2}[A-Za-z0-9._+-]+)?$/;
+/** OpenRC service name. */
+export const SERVICE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 const ProvisionArgs = z.object({
-  packages: z.array(z.string()).describe(
+  packages: z.array(
+    z.string().regex(APK_PACKAGE_RE, "invalid apk package name"),
+  ).describe(
     "List of apk packages to install",
   ),
-  services: z.array(z.string()).optional().describe(
+  services: z.array(
+    z.string().regex(SERVICE_RE, "invalid OpenRC service name"),
+  ).optional().describe(
     "Services to enable at default runlevel after install",
   ),
 });
@@ -28,16 +49,30 @@ const ResultSchema = z.object({
   timestamp: z.string(),
 });
 
+type GlobalArgsT = z.infer<typeof GlobalArgs>;
+
+/** Shell command that refreshes indexes and installs `packages`. */
+export function buildInstallCommand(packages: string[]): string {
+  return `apk update && apk add ${packages.map(shellQuote).join(" ")}`;
+}
+
+/** Shell command that adds `service` to the default runlevel and starts it. */
+export function buildServiceCommand(service: string): string {
+  const q = shellQuote(service);
+  return `rc-update add ${q} default && rc-service ${q} start`;
+}
+
 /** Swamp model definition for `@keeb/alpine/packages`. */
-export const model: {
-  type: string;
-  version: string;
-  resources: Record<string, unknown>;
-  globalArguments: typeof GlobalArgs;
-  methods: Record<string, unknown>;
-} = {
+export const model = {
   type: "@keeb/alpine/packages",
   version: "2026.03.29.2",
+  upgrades: [
+    {
+      toVersion: "2026.03.29.2",
+      description: "No globalArguments schema changes; stamps typeVersion",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   resources: {
     "result": {
       description: "Package provisioning result",
@@ -47,51 +82,77 @@ export const model: {
     },
   },
   globalArguments: GlobalArgs,
+  checks: {
+    "valid-ssh-target": {
+      description: "sshHost and sshUser are set and safe to pass to ssh",
+      labels: ["policy"],
+      execute: (context: { globalArgs: GlobalArgsT }) => {
+        try {
+          assertSshHost(context.globalArgs.sshHost);
+          assertSshUser(context.globalArgs.sshUser ?? "root");
+          return Promise.resolve({ pass: true });
+        } catch (err) {
+          return Promise.resolve({
+            pass: false,
+            errors: [(err as Error).message],
+          });
+        }
+      },
+    },
+  },
   methods: {
     provision: {
       description:
         "Install apk packages and optionally enable services on a running Alpine VM",
       arguments: ProvisionArgs,
-      execute: async (args, context) => {
-        const { packages, services = [] } = args;
-        const { sshHost, sshUser = "root" } = context.globalArgs;
+      execute: async (
+        rawArgs: z.input<typeof ProvisionArgs>,
+        context: {
+          globalArgs: GlobalArgsT;
+          logger: { info(msg: string, props?: Record<string, unknown>): void };
+          writeResource: (
+            specName: string,
+            name: string,
+            data: Record<string, unknown>,
+          ) => Promise<unknown>;
+        },
+      ) => {
+        const { packages, services = [] } = ProvisionArgs.parse(rawArgs);
+        const { sshHost } = context.globalArgs;
+        const sshUser = context.globalArgs.sshUser ?? "root";
+        const log = context.logger;
 
-        if (!sshHost) {
-          throw new Error(
-            "sshHost is required — VM must be running with an IP",
-          );
-        }
-        if (!packages || packages.length === 0) {
+        assertSshHost(sshHost);
+        assertSshUser(sshUser);
+        if (packages.length === 0) {
           throw new Error("At least one package is required");
         }
 
-        console.log(
-          `[provision] Installing ${packages.length} package(s) on ${sshHost}`,
-        );
+        log.info("Installing {count} package(s) on {sshHost}", {
+          count: packages.length,
+          sshHost,
+        });
 
-        // Wait for SSH
-        console.log(`[provision] Waiting for SSH on ${sshHost}...`);
+        log.info("Waiting for SSH on {sshHost}", { sshHost });
         const sshReady = await waitForSsh(sshHost, sshUser, 60, 3);
         if (!sshReady) {
           throw new Error(`SSH not ready on ${sshHost} after 60s`);
         }
 
-        // Update repositories and install packages
-        const pkgList = packages.join(" ");
-        console.log(`[provision] Installing: ${pkgList}`);
-        await sshExec(sshHost, sshUser, `apk update && apk add ${pkgList}`);
-        console.log(`[provision] Packages installed`);
+        log.info("Installing {packages}", { packages: packages.join(" ") });
+        await sshExec(sshHost, sshUser, buildInstallCommand(packages));
 
-        // Enable services if requested
-        const enabled = [];
+        const enabled: string[] = [];
         for (const svc of services) {
-          console.log(`[provision] Enabling service: ${svc}`);
-          await sshExec(sshHost, sshUser, `rc-update add ${svc} default`);
-          await sshExec(sshHost, sshUser, `rc-service ${svc} start`);
+          log.info("Enabling service {service}", { service: svc });
+          await sshExec(sshHost, sshUser, buildServiceCommand(svc));
           enabled.push(svc);
         }
 
-        console.log(`[provision] Done`);
+        log.info("Provisioned {count} package(s), enabled {services}", {
+          count: packages.length,
+          services: enabled.join(", ") || "none",
+        });
 
         const handle = await context.writeResource("result", "result", {
           success: true,

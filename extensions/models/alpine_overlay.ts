@@ -2,9 +2,20 @@
  * @keeb/alpine/overlay model — package an Alpine diskless overlay on
  * a gold-image VM via `lbu package` and deploy the resulting apkovl.tar.gz
  * to a TFTP server for PXE-booted clients to pick up.
+ *
+ * @module
  */
 import { z } from "npm:zod@4";
-import { sshExec } from "./lib/ssh.ts";
+import {
+  assertSafeAbsolutePath,
+  assertSshHost,
+  assertSshUser,
+  scpCopy,
+  scpRemote,
+  shellQuote,
+  sshExec,
+  sshExecRaw,
+} from "./lib/ssh.ts";
 
 const GlobalArgs = z.object({
   sshHost: z.string().describe(
@@ -28,16 +39,33 @@ const OverlaySchema = z.object({
   timestamp: z.string(),
 });
 
+type GlobalArgsT = z.infer<typeof GlobalArgs>;
+
+/** Hostname reported by the VM; used in local and remote file names. */
+const VM_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})$/;
+
+/** Validate the hostname a VM reported before it is used in file paths. */
+export function parseVmHostname(stdout: string): string {
+  const hostname = stdout.trim();
+  if (!VM_HOSTNAME_RE.test(hostname) || hostname.includes("..")) {
+    throw new Error(
+      `VM reported an unusable hostname ${JSON.stringify(hostname)}`,
+    );
+  }
+  return hostname;
+}
+
 /** Swamp model definition for `@keeb/alpine/overlay`. */
-export const model: {
-  type: string;
-  version: string;
-  resources: Record<string, unknown>;
-  globalArguments: typeof GlobalArgs;
-  methods: Record<string, unknown>;
-} = {
+export const model = {
   type: "@keeb/alpine/overlay",
   version: "2026.03.29.2",
+  upgrades: [
+    {
+      toVersion: "2026.03.29.2",
+      description: "No globalArguments schema changes; stamps typeVersion",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   resources: {
     "overlay": {
       description: "Overlay deployment result",
@@ -47,102 +75,119 @@ export const model: {
     },
   },
   globalArguments: GlobalArgs,
+  checks: {
+    "valid-ssh-target": {
+      description: "sshHost and sshUser are set and safe to pass to ssh",
+      labels: ["policy"],
+      execute: (context: { globalArgs: GlobalArgsT }) => {
+        try {
+          assertSshHost(context.globalArgs.sshHost);
+          assertSshUser(context.globalArgs.sshUser ?? "root");
+          return Promise.resolve({ pass: true });
+        } catch (err) {
+          return Promise.resolve({
+            pass: false,
+            errors: [(err as Error).message],
+          });
+        }
+      },
+    },
+  },
   methods: {
     deployApkovl: {
       description:
         "Package the Alpine overlay on a VM via lbu and deploy it to the TFTP server",
       arguments: DeployApkovlArgs,
-      execute: async (args, context) => {
+      execute: async (
+        args: z.infer<typeof DeployApkovlArgs>,
+        context: {
+          globalArgs: GlobalArgsT;
+          logger: {
+            info(msg: string, props?: Record<string, unknown>): void;
+            warning(msg: string, props?: Record<string, unknown>): void;
+          };
+          writeResource: (
+            specName: string,
+            name: string,
+            data: Record<string, unknown>,
+          ) => Promise<unknown>;
+        },
+      ) => {
         const { tftpHost, tftpPath } = args;
-        const { sshHost, sshUser = "root" } = context.globalArgs;
+        const { sshHost } = context.globalArgs;
+        const sshUser = context.globalArgs.sshUser ?? "root";
+        const log = context.logger;
 
-        if (!sshHost) {
-          throw new Error(
-            "sshHost is required — run ensureVmRunning first to populate the VM IP",
-          );
-        }
+        assertSshHost(sshHost);
+        assertSshUser(sshUser);
         if (!tftpHost) {
           throw new Error("tftpHost is required for apkovl deployment");
         }
         if (!tftpPath) {
           throw new Error("tftpPath is required for apkovl deployment");
         }
+        assertSshHost(tftpHost);
+        const tftpTarget = `${
+          tftpPath.replace(/\/+$/, "")
+        }/alpine.apkovl.tar.gz`;
+        assertSafeAbsolutePath(tftpTarget, "tftpPath");
 
-        console.log(
-          `[deployApkovl] VM: ${sshHost}, TFTP: ${tftpHost}:${tftpPath}`,
+        log.info("Deploying overlay from {sshHost} to {tftpHost}:{tftpPath}", {
+          sshHost,
+          tftpHost,
+          tftpPath,
+        });
+
+        const hostname = parseVmHostname(
+          (await sshExec(sshHost, sshUser, "hostname")).stdout,
         );
-
-        // Step 1: Get hostname from the VM
-        console.log(`[deployApkovl] Step 1: Getting hostname from VM...`);
-        const hostnameResult = await sshExec(sshHost, sshUser, "hostname");
-        const hostname = hostnameResult.stdout.trim();
-        console.log(`[deployApkovl] Hostname: ${hostname}`);
-
         const overlayFile = `${hostname}.apkovl.tar.gz`;
-        console.log(`[deployApkovl] Overlay filename: ${overlayFile}`);
         const remotePath = `/tmp/${overlayFile}`;
-
-        // Step 2: Package overlay via lbu
-        console.log(`[deployApkovl] Step 2: Packaging overlay via lbu...`);
-        await sshExec(sshHost, sshUser, `lbu package ${remotePath}`);
-        console.log(`[deployApkovl] Overlay packaged: ${remotePath}`);
-
-        // Step 3: SCP overlay from VM to local /tmp
-        console.log(
-          `[deployApkovl] Step 3: Copying overlay from VM to local /tmp...`,
-        );
-        // @ts-ignore - Deno API
-        const scpDown = new Deno.Command("scp", {
-          args: [
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            `${sshUser}@${sshHost}:${remotePath}`,
-            `/tmp/${overlayFile}`,
-          ],
+        log.info("VM hostname {hostname}; packaging {remotePath} via lbu", {
+          hostname,
+          remotePath,
         });
-        const scpDownResult = await scpDown.output();
-        if (scpDownResult.code !== 0) {
-          const err = new TextDecoder().decode(scpDownResult.stderr);
-          throw new Error(`SCP from VM failed: ${err}`);
-        }
-        console.log(`[deployApkovl] Overlay copied to /tmp/${overlayFile}`);
-
-        // Step 4: SCP overlay from local to TFTP server
-        const tftpTarget = `${tftpPath}/alpine.apkovl.tar.gz`;
-        console.log(
-          `[deployApkovl] Step 4: Deploying overlay to TFTP server ${tftpHost}:${tftpTarget}...`,
-        );
-        // @ts-ignore - Deno API
-        const scpUp = new Deno.Command("scp", {
-          args: [
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            `/tmp/${overlayFile}`,
-            `root@${tftpHost}:${tftpTarget}`,
-          ],
-        });
-        const scpUpResult = await scpUp.output();
-        if (scpUpResult.code !== 0) {
-          const err = new TextDecoder().decode(scpUpResult.stderr);
-          throw new Error(`SCP to TFTP server failed: ${err}`);
-        }
-        console.log(
-          `[deployApkovl] Overlay deployed to ${tftpHost}:${tftpTarget}`,
-        );
-
-        // Cleanup local temp file
         try {
-          // @ts-ignore - Deno API
-          await Deno.remove(`/tmp/${overlayFile}`);
-        } catch (_e) {
-          // Ignore cleanup errors
+          await sshExec(
+            sshHost,
+            sshUser,
+            `lbu package ${shellQuote(remotePath)}`,
+          );
+
+          const localDir = await Deno.makeTempDir({
+            prefix: "alpine-apkovl-",
+          });
+          const localPath = `${localDir}/${overlayFile}`;
+          try {
+            log.info("Copying overlay from VM to {localPath}", { localPath });
+            await scpCopy(scpRemote(sshUser, sshHost, remotePath), localPath);
+
+            log.info("Uploading overlay to {tftpHost}:{tftpTarget}", {
+              tftpHost,
+              tftpTarget,
+            });
+            await scpCopy(localPath, scpRemote("root", tftpHost, tftpTarget));
+          } finally {
+            await Deno.remove(localDir, { recursive: true }).catch(() => {});
+          }
+        } finally {
+          const rm = await sshExecRaw(
+            sshHost,
+            sshUser,
+            `rm -f ${shellQuote(remotePath)}`,
+          ).catch(() => ({ code: -1 }));
+          if (rm.code !== 0) {
+            log.warning("Could not remove {remotePath} on {sshHost}", {
+              remotePath,
+              sshHost,
+            });
+          }
         }
 
-        console.log(`[deployApkovl] Deployment complete`);
+        log.info("Overlay deployed to {tftpHost}:{tftpTarget}", {
+          tftpHost,
+          tftpTarget,
+        });
 
         const handle = await context.writeResource("overlay", "overlay", {
           success: true,
