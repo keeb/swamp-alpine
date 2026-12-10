@@ -50,6 +50,9 @@ const InstallArgs = z.object({
     ),
   dnsDomain: z.string().regex(HOSTNAME_RE, "dnsDomain must be a domain name")
     .default("local").describe("Search domain (default 'local')"),
+  pxePersistence: z.enum(["keep", "detach"]).default("keep").describe(
+    "keep: installed system still NFS-mounts pxe-data/<host> over /home and /var/lib/docker (legacy). detach: the disk is the only storage",
+  ),
 });
 
 const ResultSchema = z.object({
@@ -124,6 +127,27 @@ export function buildPostInstallScript(disk: string): string {
   ].join(" && ");
 }
 
+/**
+ * The PXE overlay's per-host NFS persistence (TrueNAS pxe-data/<host> bound
+ * over /home and /var/lib/docker, plus a modloop fetch) is copied onto the
+ * disk by setup-alpine. A stateful VM owns its disk, so "detach" strips it.
+ * `root` is "/mnt" during install, "" on a running system.
+ */
+export function buildDetachScript(root: string): string {
+  return [
+    `rm -f ${root}/etc/local.d/nfs-mount.start ${root}/etc/local.d/modloop-mount.start`,
+    `sed -i '/[[:space:]]nfs[[:space:]]/d' ${root}/etc/fstab`,
+  ].join(" && ");
+}
+
+/** Unmount live NFS persistence on a running system (lazy — paths may be busy). */
+export const DETACH_LIVE_SCRIPT = [
+  "service docker stop 2>/dev/null || true",
+  "for m in /home /var/lib/docker /mnt/persist /persist; do grep -q \" $m nfs\" /proc/mounts && umount -l $m; done",
+  "service docker start 2>/dev/null || true",
+  "! grep -q ' nfs ' /proc/mounts",
+].join("; ");
+
 /** Strict unmount used on the success path. */
 export const UNMOUNT_SCRIPT =
   "umount /mnt/dev && umount /mnt/sys && umount /mnt/proc && umount /mnt/boot && umount /mnt";
@@ -186,8 +210,8 @@ export const model = {
           ) => Promise<unknown>;
         },
       ) => {
-        const { hostname, password, disk, dnsServer, dnsDomain } = InstallArgs
-          .parse(rawArgs);
+        const { hostname, password, disk, dnsServer, dnsDomain, pxePersistence } =
+          InstallArgs.parse(rawArgs);
         const { sshHost } = context.globalArgs;
         const sshUser = context.globalArgs.sshUser ?? "root";
         assertSshHost(sshHost);
@@ -253,6 +277,10 @@ export const model = {
         log.info("Post-install setup (SSH keys, guest agent, repos)");
         try {
           await sshExec(sshHost, sshUser, buildPostInstallScript(disk));
+          if (pxePersistence === "detach") {
+            log.info("Detaching PXE NFS persistence from the installed system");
+            await sshExec(sshHost, sshUser, buildDetachScript("/mnt"));
+          }
           await sshExec(sshHost, sshUser, "chroot /mnt chpasswd", {
             stdin: `root:${password}\n`,
           });
@@ -271,6 +299,42 @@ export const model = {
           success: true,
           hostname,
           disk,
+          timestamp: new Date().toISOString(),
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+    detachPxePersistence: {
+      description:
+        "On an already-installed VM: remove the inherited PXE NFS persistence (fstab + local.d) and unmount it now. Data on the NFS share is left untouched on TrueNAS.",
+      arguments: z.object({
+        hostname: z.string().regex(HOSTNAME_RE).describe("Recorded on the result"),
+      }),
+      execute: async (
+        rawArgs: { hostname: string },
+        context: {
+          globalArgs: GlobalArgsT;
+          logger: Logger;
+          writeResource: (
+            specName: string,
+            name: string,
+            data: Record<string, unknown>,
+          ) => Promise<unknown>;
+        },
+      ) => {
+        const { sshHost } = context.globalArgs;
+        const sshUser = context.globalArgs.sshUser ?? "root";
+        assertSshHost(sshHost);
+        assertSshUser(sshUser);
+        context.logger.info("Detaching PXE NFS persistence on {sshHost}", {
+          sshHost,
+        });
+        await sshExec(sshHost, sshUser, buildDetachScript(""));
+        await sshExec(sshHost, sshUser, DETACH_LIVE_SCRIPT);
+        const handle = await context.writeResource("result", "result", {
+          success: true,
+          hostname: rawArgs.hostname,
+          disk: "detached",
           timestamp: new Date().toISOString(),
         });
         return { dataHandles: [handle] };
